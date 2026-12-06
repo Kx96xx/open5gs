@@ -1,5 +1,5 @@
 name: Debug macOS csfb exit abort
-on: [push]
+on: [push, workflow_dispatch]
 
 jobs:
   macos-latest:
