@@ -1,10 +1,14 @@
-name: Meson Continuous Integration
-on: [push, pull_request]
+name: Debug macOS csfb exit abort
+on: [push]
 
 jobs:
   macos-latest:
-    name: Build and Test on MacOS Latest
+    name: Build and Test on MacOS Latest (${{ matrix.shard }})
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
     - name: Install and start MongoDB
       run: |
@@ -69,35 +73,35 @@ jobs:
         CC: gcc
     - name : Build Open5GS
       run: ninja -C build
-    - name: Test Open5GS
-      run: sudo meson test -C build -v -t 3
-
-  ubuntu-latest:
-    name: Build and Test on Ubuntu Latest
-    runs-on: ubuntu-latest
-    services:
-      mongodb:
-        image: mongo
-        ports:
-          - 27017:27017
-    steps:
-    - name: Create the TUN device with the interface name `ogstun`.
+    - name: Repeat the csfb suite to catch the exit abort
       run: |
-          sudo ip tuntap add name ogstun mode tun
-          sudo ip addr add 10.45.0.1/16 dev ogstun
-          sudo ip addr add 2001:db8:cafe::1/48 dev ogstun
-          sudo ip link set ogstun up
-    - name: Install the dependencies for building the source code.
-      run: |
-          sudo apt update
-          sudo apt install python3-pip python3-setuptools python3-wheel ninja-build build-essential flex bison git libsctp-dev libgnutls28-dev libgcrypt-dev libssl-dev libidn11-dev libmongoc-dev libbson-dev libyaml-dev libnghttp2-dev libmicrohttpd-dev libcurl4-gnutls-dev libnghttp2-dev libtins-dev libtalloc-dev libc-ares-dev meson
-    - name: Check out repository code
-      uses: actions/checkout@main
-    - name: Setup Meson Build
-      run: meson setup build
-      env:
-        CC: gcc
-    - name : Build Open5GS
-      run: ninja -C build
-    - name: Test Open5GS
-      run: meson test -C build -v -t 3
+          set +e
+          mkdir -p hanglogs
+          for i in $(seq 1 50); do
+              start=$(date +%s)
+              mkdir -p hanglogs/it-$i
+              sudo tcpdump -i lo0 -s 0 -U -w hanglogs/it-$i/lo.pcap \
+                  'sctp or udp port 9899 or udp port 2123 or udp port 8805 or tcp port 3868' > /dev/null 2>&1 &
+              sudo env HANGLOG_DIR=$PWD/hanglogs/it-$i meson test -C build -v -t 3 --no-rebuild --test-args='-e warn' csfb > hanglogs/it-$i/meson.out 2>&1
+              rc=$?
+              sudo pkill -INT tcpdump
+              sleep 6
+              sudo cp build/meson-logs/testlog.txt hanglogs/it-$i/testlog.txt
+              echo "iteration $i rc=$rc $(( $(date +%s) - start ))s"
+              grep -E "^ *[0-9]+/[0-9]+ .*(TIMEOUT|FAIL)" hanglogs/it-$i/meson.out || true
+              grep -h "still running" hanglogs/it-$i/testlog.txt || true
+              ps -axo pid,comm | grep -E 'open5gs-' && echo "processes left after iteration $i" || true
+              for p in $(ps -axo pid,comm | awk '$2 ~ /open5gs-/ {print $1}'); do sudo kill -9 $p || true; done
+              # keep everything for failed iterations; keep only the timing lines of passes
+              if [ $rc -eq 0 ]; then
+                  sudo grep -h '^DBG' hanglogs/it-$i/testlog.txt > hanglogs/pass-$i-dbg.txt
+                  sudo rm -rf hanglogs/it-$i
+              fi
+          done
+          sudo chmod -R a+rX hanglogs
+    - name: Upload the logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: hanglogs-${{ matrix.shard }}
+        path: hanglogs/

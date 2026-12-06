@@ -20,6 +20,16 @@
 #include "test-config-private.h"
 #include "test-common.h"
 
+#include <sys/wait.h>
+
+/* DEBUG ONLY (fork): timestamps for the exit abort hunt */
+static double dbg_now(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec + tv.tv_usec / 1e6;
+}
+
 static void run(int argc, const char *const argv[],
         const char *name, void (*init)(const char * const argv[]))
 {
@@ -110,12 +120,42 @@ static void child_main(void *data)
     ogs_assert(ret == 0);
     out = ogs_proc_stdout(current);
     ogs_assert(out);
+    fprintf(stderr, "DBG %.3f %s[%d] pid %d started\n",
+            dbg_now(), current->nf_name, current->index, (int)current->child);
 
     while(fgets(buf, OGS_HUGE_LEN, out)) {
         printf("%s", buf);
+        fflush(stdout);
+    }
+    fprintf(stderr, "DBG %.3f %s[%d] pid %d stdout EOF\n",
+            dbg_now(), current->nf_name, current->index, (int)current->child);
+
+    {
+        int status = 0;
+        pid_t pid = current->child;
+        double t0 = dbg_now();
+        /* peek: is the process already gone when the pipe closes? */
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        fprintf(stderr, "DBG %.3f pid %d at EOF: %s\n", t0, (int)pid,
+                w == pid ? "already exited" : "still alive");
+        if (w == pid) {
+            fprintf(stderr, "DBG pid %d status 0x%x exited %d code %d "
+                    "signaled %d sig %d\n", (int)pid, status,
+                    WIFEXITED(status), WEXITSTATUS(status),
+                    WIFSIGNALED(status), WTERMSIG(status));
+            current->child = 0;
+            if (current->stdin_file) {
+                fclose(current->stdin_file);
+                current->stdin_file = 0;
+            }
+            ret = 0;
+            goto joined;
+        }
     }
 
     ret = ogs_proc_join(current, &out_return_code);
+    fprintf(stderr, "DBG %.3f %s pid joined\n", dbg_now(), thread_data->nf_name);
+joined:
     ogs_assert(ret == 0);
     ogs_assert(out_return_code == 0);
 
@@ -161,12 +201,38 @@ void test_child_terminate(void)
 {
     int i;
     ogs_proc_t *current = NULL;
+    char cmd[2048];
+    char pids[512] = "";
+    const char *dir = getenv("HANGLOG_DIR");
+
     for (i = 0; i < process_num; i++) {
         current = &process[i];
 
         if (current->stdin_file != 0 &&  current->child != 0) {
+            fprintf(stderr, "DBG %.3f SIGTERM %s[%d] pid %d\n", dbg_now(),
+                    current->nf_name, current->index, (int)current->child);
+            ogs_snprintf(pids + strlen(pids), sizeof(pids) - strlen(pids),
+                    " %d", (int)current->child);
             ogs_proc_terminate(current);
         }
+    }
+
+    /* Watchdog: 4.5 s after SIGTERM (the harness aborts at 5 s), record
+     * every NF still alive, what the test process holds, and stacks. */
+    if (dir) {
+        ogs_snprintf(cmd, sizeof cmd,
+            "( sleep 4.5; d=%s/wd-%d; mkdir -p $d; "
+            "perl -MTime::HiRes=time -e 'printf \"%%.3f\\n\", time' > $d/time; "
+            "ps -axo pid,ppid,stat,etime,command > $d/ps.txt; "
+            "lsof -p %d > $d/lsof-test.txt 2>&1; "
+            "sample %d 1 -file $d/sample-test.txt > /dev/null 2>&1; "
+            "for p in%s; do if kill -0 $p 2>/dev/null; then "
+            "echo $p >> $d/alive; lsof -p $p > $d/lsof-$p.txt 2>&1; "
+            "sample $p 2 -file $d/sample-$p.txt > /dev/null 2>&1; fi; done "
+            ") > /dev/null 2>&1 &",
+            dir, (int)getpid(), (int)getpid(), (int)getpid(), pids);
+        if (system(cmd) != 0)
+            fprintf(stderr, "DBG watchdog launch failed\n");
     }
 }
 
